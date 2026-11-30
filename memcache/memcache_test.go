@@ -1479,6 +1479,25 @@ func TestWithShardKey(t *testing.T) {
 		}
 	})
 
+	t.Run("Get finds an item that Set stored with the per-item shard key", func(t *testing.T) {
+		key := "get-key-per-item"
+		shardKey := stringOnOtherServer(t, servers, key)
+		if err := c.Set(&Item{Key: key, ShardKey: shardKey, Value: []byte("v")}); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+
+		item, err := c.Get(key, WithShardKey(shardKey))
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if string(item.Value) != "v" {
+			t.Fatalf("Get returned value %q, want %q", item.Value, "v")
+		}
+		if _, err := c.Get(key); !errors.Is(err, ErrCacheMiss) {
+			t.Fatalf("Get without the shard key returned %v, want ErrCacheMiss", err)
+		}
+	})
+
 	t.Run("Add and Replace use the server of the shard key", func(t *testing.T) {
 		key := "add-replace-key"
 		shardKey := stringOnOtherServer(t, servers, key)
@@ -1488,6 +1507,33 @@ func TestWithShardKey(t *testing.T) {
 			t.Fatalf("Replace of a missing item returned %v, want ErrNotStored", err)
 		}
 		if err := c.Add(&Item{Key: key, Value: []byte("1")}, withShardKey); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+		if err := c.Add(&Item{Key: key, Value: []byte("2")}, withShardKey); !errors.Is(err, ErrNotStored) {
+			t.Fatalf("Add of an existing item returned %v, want ErrNotStored", err)
+		}
+		if err := c.Replace(&Item{Key: key, Value: []byte("3")}, withShardKey); err != nil {
+			t.Fatalf("Replace: %v", err)
+		}
+
+		item, err := c.Get(key, withShardKey)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if string(item.Value) != "3" {
+			t.Fatalf("Get returned value %q, want %q", item.Value, "3")
+		}
+	})
+
+	t.Run("Add and Replace use the server of the per-item shard key", func(t *testing.T) {
+		key := "add-replace-key-per-item"
+		shardKey := stringOnOtherServer(t, servers, key)
+		withShardKey := WithShardKey(shardKey)
+
+		if err := c.Replace(&Item{Key: key, ShardKey: shardKey, Value: []byte("1")}); !errors.Is(err, ErrNotStored) {
+			t.Fatalf("Replace of a missing item returned %v, want ErrNotStored", err)
+		}
+		if err := c.Add(&Item{Key: key, ShardKey: shardKey, Value: []byte("1")}); err != nil {
 			t.Fatalf("Add: %v", err)
 		}
 		if err := c.Add(&Item{Key: key, Value: []byte("2")}, withShardKey); !errors.Is(err, ErrNotStored) {
@@ -1520,6 +1566,33 @@ func TestWithShardKey(t *testing.T) {
 		}
 		item.Value = []byte("new")
 		if err := c.CompareAndSwap(item, withShardKey); err != nil {
+			t.Fatalf("CompareAndSwap: %v", err)
+		}
+
+		item, err = c.Get(key, withShardKey)
+		if err != nil {
+			t.Fatalf("Get after CompareAndSwap: %v", err)
+		}
+		if string(item.Value) != "new" {
+			t.Fatalf("Get returned value %q, want %q", item.Value, "new")
+		}
+	})
+
+	t.Run("CompareAndSwap swaps an item that sits on the server of the per-item shard key", func(t *testing.T) {
+		key := "cas-key-per-item"
+		shardKey := stringOnOtherServer(t, servers, key)
+		withShardKey := WithShardKey(shardKey)
+		if err := c.Set(&Item{Key: key, Value: []byte("old")}, withShardKey); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+
+		item, err := c.Get(key, withShardKey)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		item.Value = []byte("new")
+		item.ShardKey = shardKey
+		if err := c.CompareAndSwap(item); err != nil {
 			t.Fatalf("CompareAndSwap: %v", err)
 		}
 
@@ -1565,6 +1638,18 @@ func TestWithShardKey(t *testing.T) {
 			t.Fatalf("SetMulti: %v", err)
 		}
 		_, err := c.Get(key, withShardKey)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+	})
+
+	t.Run("SetMulti acts on an item that sits on the server of the per-item shard key", func(t *testing.T) {
+		key := "setmulti-key-per-item"
+		shardKey := stringOnOtherServer(t, servers, key)
+		if _, err := c.SetMulti([]*Item{{Key: key, ShardKey: shardKey, Expiration: 300, Value: []byte("10")}}, 1); err != nil {
+			t.Fatalf("SetMulti: %v", err)
+		}
+		_, err := c.Get(key, WithShardKey(shardKey))
 		if err != nil {
 			t.Fatalf("Get: %v", err)
 		}
@@ -1740,7 +1825,11 @@ func TestWithShardKey(t *testing.T) {
 						_, err := rc.GetMulti(ctx, nil, withShardKey)
 						return err
 					},
-					"Set":            func() error { return rc.Set(newItem(), withShardKey) },
+					"Set": func() error { return rc.Set(newItem(), withShardKey) },
+					"SetMulti": func() error {
+						_, err := rc.SetMulti([]*Item{newItem()}, 1, withShardKey)
+						return err
+					},
 					"Add":            func() error { return rc.Add(newItem(), withShardKey) },
 					"Replace":        func() error { return rc.Replace(newItem(), withShardKey) },
 					"CompareAndSwap": func() error { return rc.CompareAndSwap(newItem(), withShardKey) },
@@ -1801,7 +1890,11 @@ func TestWithShardKey(t *testing.T) {
 				_, err := rc.Get(illegal, withShardKey)
 				return err
 			},
-			"Set":            func() error { return rc.Set(newItem(), withShardKey) },
+			"Set": func() error { return rc.Set(newItem(), withShardKey) },
+			"SetMulti": func() error {
+				_, err := rc.SetMulti([]*Item{newItem()}, 1, withShardKey)
+				return err
+			},
 			"Add":            func() error { return rc.Add(newItem(), withShardKey) },
 			"Replace":        func() error { return rc.Replace(newItem(), withShardKey) },
 			"CompareAndSwap": func() error { return rc.CompareAndSwap(newItem(), withShardKey) },
