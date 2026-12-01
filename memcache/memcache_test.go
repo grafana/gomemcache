@@ -1655,6 +1655,42 @@ func TestWithShardKey(t *testing.T) {
 		}
 	})
 
+	t.Run("SetMulti acts on items that set on multiple servers by per-item shard key", func(t *testing.T) {
+		shardKeyA := "setmulti-shard-key-per-item-a"
+		shardKeyB := stringOnOtherServer(t, servers, shardKeyA)
+		items := []*Item{
+			{Key: "set-multi-key-per-item-a-1", ShardKey: shardKeyA, Expiration: 180, Value: []byte("1")},
+			{Key: "set-multi-key-per-item-a-2", ShardKey: shardKeyA, Expiration: 180, Value: []byte("2")},
+			{Key: "set-multi-key-per-item-b-1", ShardKey: shardKeyB, Expiration: 180, Value: []byte("3")},
+			{Key: "set-multi-key-per-item-b-2", ShardKey: shardKeyB, Expiration: 180, Value: []byte("4")},
+		}
+		res, err := c.SetMulti(items, 2)
+		if err != nil {
+			t.Fatalf("SetMulti: %v", err)
+		}
+		if res.Stored != len(items) {
+			t.Fatalf("SetMulti results not stored: %v", res)
+		}
+
+		for _, item := range items {
+			got, err := c.Get(item.Key, WithShardKey(item.ShardKey))
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+
+			if bytes.Compare(got.Value, item.Value) != 0 {
+				t.Fatalf("Get: expected %v, got %v", item.Value, got.Value)
+			}
+		}
+	})
+
+	t.Run("SetMulti returns an error for conflicting option and per-item shard keys", func(t *testing.T) {
+		_, err := c.SetMulti([]*Item{{Key: "key-1", ShardKey: "shard-key-1", Expiration: 30, Value: []byte("1")}}, 1, WithShardKey("shard-key-2"))
+		if !errors.Is(err, ErrMalformedKey) {
+			t.Fatalf("SetMulti: expected %v, got %v", ErrMalformedKey, err)
+		}
+	})
+
 	t.Run("GetMulti with the shard key returns the items that arrived before a server error", func(t *testing.T) {
 		type result struct {
 			items map[string]*Item

@@ -23,16 +23,6 @@ func shardKeyOf(opts []Option) string {
 	return newOptions(opts...).ShardKey
 }
 
-// shardKeyOfItem returns the per-item shard key if set, or the shard key that opts
-// set, or an empty string when not set.
-func shardKeyOfItem(item *Item, opts []Option) string {
-	if item.ShardKey != "" {
-		return item.ShardKey
-	}
-
-	return shardKeyOf(opts)
-}
-
 // legalShardKey reports whether shardKey is empty, which means no shard key, or
 // follows the rule of an item key.
 func legalShardKey(shardKey string) bool {

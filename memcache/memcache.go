@@ -546,9 +546,14 @@ func (c *Client) getConn(addr net.Addr) (*conn, error) {
 }
 
 func (c *Client) onItem(item *Item, shardKey string, fn func(*Client, *bufio.ReadWriter, *Item) error) error {
-	if !legalKey(item.Key) || !legalShardKey(shardKey) {
+	if !legalKey(item.Key) || !legalShardKey(item.ShardKey) || !legalShardKey(shardKey) {
 		return ErrMalformedKey
 	}
+
+	if item.ShardKey != "" {
+		shardKey = item.ShardKey
+	}
+
 	addr, err := c.selector.PickServer(selectorKey(item.Key, shardKey))
 	if err != nil {
 		return err
@@ -977,6 +982,13 @@ func (c *Client) setMulti(items []*Item, batchSize int, opts ...Option) (Storage
 				return StorageMultiResult{Rejected: len(items)}, ErrMalformedKey
 			}
 
+			// There was a shard key set as an option and a shard key set per item
+			// and they are different from each other. Return an error here since this
+			// indicates a bug in the way the caller is using this client.
+			if shardKey != "" && shardKey != item.ShardKey {
+				return StorageMultiResult{Rejected: len(items)}, ErrMalformedKey
+			}
+
 			itemShardKey = item.ShardKey
 		}
 
@@ -1119,7 +1131,7 @@ func (c *Client) populateSetBatch(rw *bufio.ReadWriter, items []*Item) (StorageM
 
 // Set writes the given item, unconditionally.
 func (c *Client) Set(item *Item, opts ...Option) error {
-	return c.onItem(item, shardKeyOfItem(item, opts), (*Client).set)
+	return c.onItem(item, shardKeyOf(opts), (*Client).set)
 }
 
 func (c *Client) set(rw *bufio.ReadWriter, item *Item) error {
@@ -1129,7 +1141,7 @@ func (c *Client) set(rw *bufio.ReadWriter, item *Item) error {
 // Add writes the given item, if no value already exists for its
 // key. ErrNotStored is returned if that condition is not met.
 func (c *Client) Add(item *Item, opts ...Option) error {
-	return c.onItem(item, shardKeyOfItem(item, opts), (*Client).add)
+	return c.onItem(item, shardKeyOf(opts), (*Client).add)
 }
 
 func (c *Client) add(rw *bufio.ReadWriter, item *Item) error {
@@ -1139,7 +1151,7 @@ func (c *Client) add(rw *bufio.ReadWriter, item *Item) error {
 // Replace writes the given item, but only if the server *does*
 // already hold data for this key
 func (c *Client) Replace(item *Item, opts ...Option) error {
-	return c.onItem(item, shardKeyOfItem(item, opts), (*Client).replace)
+	return c.onItem(item, shardKeyOf(opts), (*Client).replace)
 }
 
 func (c *Client) replace(rw *bufio.ReadWriter, item *Item) error {
@@ -1158,7 +1170,7 @@ func (c *Client) replace(rw *bufio.ReadWriter, item *Item) error {
 // item with a shard key, pass the same shard key to CompareAndSwap or set
 // the shard key on the item to CompareAndSwap.
 func (c *Client) CompareAndSwap(item *Item, opts ...Option) error {
-	return c.onItem(item, shardKeyOfItem(item, opts), (*Client).cas)
+	return c.onItem(item, shardKeyOf(opts), (*Client).cas)
 }
 
 func (c *Client) cas(rw *bufio.ReadWriter, item *Item) error {
