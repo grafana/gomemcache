@@ -1678,7 +1678,7 @@ func TestWithShardKey(t *testing.T) {
 				t.Fatalf("Get: %v", err)
 			}
 
-			if bytes.Compare(got.Value, item.Value) != 0 {
+			if !bytes.Equal(got.Value, item.Value) {
 				t.Fatalf("Get: expected %v, got %v", item.Value, got.Value)
 			}
 		}
