@@ -77,6 +77,16 @@ const (
 	// kept for any single address.
 	DefaultMaxIdleConns = 2
 
+	// DefaultGetMultiBatchSize is the default number of keys that are requested
+	// from a single server at once when using GetMulti. If there are more keys than
+	// the batch size, they are split into sequential batches.
+	DefaultGetMultiBatchSize = 1024
+
+	// DefaultSetMultiBatchSize is the default number of items that are set on a
+	// single server at once when using SetMulti. If there are more items than the
+	// batch size, they are split into sequential batches.
+	DefaultSetMultiBatchSize = 64
+
 	// releaseIdleConnsCheckFrequency is how frequently to check if there are idle
 	// connections to release, in order to honor the configured min conns headroom.
 	releaseIdleConnsCheckFrequency = time.Minute
@@ -242,6 +252,18 @@ type Client struct {
 	// once a minute, so a connection may be closed up to a minute after it
 	// exceeds this threshold.
 	RecentlyUsedConnsThreshold time.Duration
+
+	// GetMultiBatchSize controls how many items are requested from a single server
+	// at once when multiple keys are requested using GetMulti. If there are more
+	// keys than this for a server, they will be split into multiple sequential
+	// batches. If unset, a default value is used.
+	GetMultiBatchSize int
+
+	// SetMultiBatchSize controls how many items are written to a single server at
+	// once when multiple items are set at once using SetMulti. If there are more
+	// items than this for a server, they will be split into multiple sequential
+	// batches. If unset, a default value is used.
+	SetMultiBatchSize int
 
 	// closed channel gets closed once the Client.Close() is called. Once closed,
 	// resources should be released.
@@ -409,6 +431,22 @@ func (c *Client) maxIdleConns() int {
 		return c.MaxIdleConns
 	}
 	return DefaultMaxIdleConns
+}
+
+func (c *Client) getMultiBatchSize() int {
+	if c.GetMultiBatchSize > 0 {
+		return c.GetMultiBatchSize
+	}
+
+	return DefaultGetMultiBatchSize
+}
+
+func (c *Client) setMultiBatchSize() int {
+	if c.SetMultiBatchSize > 0 {
+		return c.SetMultiBatchSize
+	}
+
+	return DefaultSetMultiBatchSize
 }
 
 func (c *Client) Close() {
@@ -623,15 +661,25 @@ func (c *Client) withKeyRw(itemKey, shardKey string, fn func(*conn) error) error
 func (c *Client) getFromAddr(ctx context.Context, addr net.Addr, keys []string, opts *Options, cb func(*Item)) error {
 	return c.withAddrRw(addr, func(conn *conn) error {
 		rw := conn.rw
-		if _, err := fmt.Fprintf(rw, "gets %s\r\n", strings.Join(keys, " ")); err != nil {
-			return err
+
+		for batch := range slices.Chunk(keys, c.getMultiBatchSize()) {
+			if ctx.Err() != nil {
+				// Return nil here since if the context was canceled, the previous batch
+				// was fully read or drained, so the connection is clean (thus it is fine
+				// to reuse).
+				return nil
+			}
+			if _, err := fmt.Fprintf(rw, "gets %s\r\n", strings.Join(batch, " ")); err != nil {
+				return err
+			}
+			if err := rw.Flush(); err != nil {
+				return err
+			}
+			if err := c.parseGetResponse(ctx, rw.Reader, conn, opts, cb); err != nil {
+				return err
+			}
 		}
-		if err := rw.Flush(); err != nil {
-			return err
-		}
-		if err := c.parseGetResponse(ctx, rw.Reader, conn, opts, cb); err != nil {
-			return err
-		}
+
 		return nil
 	})
 }
@@ -719,6 +767,8 @@ func (c *Client) touchFromAddr(addr net.Addr, keys []string, expiration int32) e
 // items may have fewer elements than the input slice, due to memcache
 // cache misses. Each key must be at most 250 bytes in length.
 // If no error is returned, the returned map will also be non-nil.
+// If the number of keys per server is higher than GetMultiBatchSize, they
+// will be fetched in sequential batches.
 func (c *Client) GetMulti(ctx context.Context, keys []string, opts ...Option) (map[string]*Item, error) {
 	// Check if context is already cancelled before doing any work
 	select {
@@ -940,13 +990,10 @@ type resultErrPair struct {
 }
 
 // SetMulti is a batch version of Set that writes multiple items to their
-// appropriate server.
-//
-// batchSize controls how many items are written to a server at a time and must be
-// at least 1. Each batch must be written to a server within the timeout being used
-// and so should not be huge. A batch size of 8 to 64 is a reasonable default.
-func (c *Client) SetMulti(items []*Item, batchSize int, opts ...Option) (StorageMultiResult, error) {
-	res, err := c.setMulti(items, batchSize, opts...)
+// appropriate server. If the number of items per server is higher than
+// SetMultiBatchSize, they will be written in sequential batches.
+func (c *Client) SetMulti(items []*Item, opts ...Option) (StorageMultiResult, error) {
+	res, err := c.setMulti(items, opts...)
 	// Anything not explicitly rejected, stored, not-stored, or that resulted in
 	// a server error counts as failed. Failed items are unknown because we don't
 	// know if they actually made it to the cache when we get a network error or
@@ -955,11 +1002,7 @@ func (c *Client) SetMulti(items []*Item, batchSize int, opts ...Option) (Storage
 	return res, err
 }
 
-func (c *Client) setMulti(items []*Item, batchSize int, opts ...Option) (StorageMultiResult, error) {
-	if batchSize < 1 {
-		return StorageMultiResult{Rejected: len(items)}, fmt.Errorf("batch size must be at least 1, got %d", batchSize)
-	}
-
+func (c *Client) setMulti(items []*Item, opts ...Option) (StorageMultiResult, error) {
 	shardKey := shardKeyOf(opts)
 	if !LegalShardKey(shardKey) {
 		return StorageMultiResult{Rejected: len(items)}, ErrMalformedKey
@@ -998,14 +1041,14 @@ func (c *Client) setMulti(items []*Item, batchSize int, opts ...Option) (Storage
 	// it but items will still be batched to reduced network round-trips.
 	if len(itemMap) == 1 {
 		for k, v := range itemMap {
-			return c.setAddr(k, v, batchSize)
+			return c.setAddr(k, v)
 		}
 	}
 
 	ch := make(chan resultErrPair, buffered)
 	for serverAddr, serverItems := range itemMap {
 		go func(addr net.Addr, items []*Item) {
-			res, err := c.setAddr(addr, items, batchSize)
+			res, err := c.setAddr(addr, items)
 			ch <- resultErrPair{res: res, err: err}
 		}(serverAddr, serverItems)
 	}
@@ -1027,7 +1070,7 @@ func (c *Client) setMulti(items []*Item, batchSize int, opts ...Option) (Storage
 	return out, errors.Join(fatals...)
 }
 
-func (c *Client) setAddr(addr net.Addr, items []*Item, batchSize int) (StorageMultiResult, error) {
+func (c *Client) setAddr(addr net.Addr, items []*Item) (StorageMultiResult, error) {
 	cn, err := c.getConn(addr)
 	if err != nil {
 		return StorageMultiResult{}, err
@@ -1038,7 +1081,7 @@ func (c *Client) setAddr(addr net.Addr, items []*Item, batchSize int) (StorageMu
 	defer cn.condRelease(&err)
 
 	var out StorageMultiResult
-	for chunk := range slices.Chunk(items, batchSize) {
+	for chunk := range slices.Chunk(items, c.setMultiBatchSize()) {
 		cn.extendDeadline()
 
 		var result StorageMultiResult
