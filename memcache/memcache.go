@@ -661,6 +661,7 @@ func (c *Client) withKeyRw(itemKey, shardKey string, fn func(*conn) error) error
 func (c *Client) getFromAddr(ctx context.Context, addr net.Addr, keys []string, opts *Options, cb func(*Item)) error {
 	return c.withAddrRw(addr, func(conn *conn) error {
 		rw := conn.rw
+		idx := 0
 
 		for batch := range slices.Chunk(keys, c.getMultiBatchSize()) {
 			if ctx.Err() != nil {
@@ -669,6 +670,14 @@ func (c *Client) getFromAddr(ctx context.Context, addr net.Addr, keys []string, 
 				// to reuse).
 				return nil
 			}
+			// Only extend the deadline if this isn't the first batch we're fetching since
+			// the deadline was just extended when the connection was acquired from the free
+			// list.
+			if idx != 0 {
+				conn.extendDeadline()
+			}
+			idx++
+
 			if _, err := fmt.Fprintf(rw, "gets %s\r\n", strings.Join(batch, " ")); err != nil {
 				return err
 			}
