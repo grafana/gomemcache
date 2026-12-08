@@ -85,7 +85,7 @@ const (
 	// DefaultSetMultiBatchSize is the default number of items that are set on a
 	// single server at once when using SetMulti. If there are more items than the
 	// batch size, they are split into sequential batches.
-	DefaultSetMultiBatchSize = 64
+	DefaultSetMultiBatchSize = 32
 
 	// releaseIdleConnsCheckFrequency is how frequently to check if there are idle
 	// connections to release, in order to honor the configured min conns headroom.
