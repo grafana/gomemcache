@@ -110,6 +110,9 @@ func TestLocalhost(t *testing.T) {
 	startServer(t, "localhost", 11221)
 
 	c := New(net.JoinHostPort("localhost", strconv.Itoa(11221)))
+	// Use small batches to make sure we're exercising the batching paths.
+	c.GetMultiBatchSize = 2
+	c.SetMultiBatchSize = 2
 	t.Cleanup(c.Close)
 
 	testWithClient(t, c)
@@ -126,6 +129,9 @@ func TestStripedServers(t *testing.T) {
 	require.NoError(t, servers.SetServers(dialAddr1, dialAddr2), "unable to set servers in selector")
 
 	c := NewStripedFromSelector(servers, 2)
+	// Use small batches to make sure we're exercising the batching paths.
+	c.GetMultiBatchSize = 2
+	c.SetMultiBatchSize = 2
 	t.Cleanup(c.Close)
 
 	testWithClient(t, c)
@@ -150,6 +156,9 @@ func TestUnixSocket(t *testing.T) {
 	}
 
 	c := New(sock)
+	// Use small batches to make sure we're exercising the batching paths.
+	c.GetMultiBatchSize = 2
+	c.SetMultiBatchSize = 2
 	t.Cleanup(c.Close)
 
 	testWithClient(t, c)
@@ -221,6 +230,25 @@ func testWithClient(t *testing.T, c *Client) {
 		require.Contains(t, m, "bar")
 		assert.Equal(t, "fooval", string(m["foo"].Value))
 		assert.Equal(t, "barval", string(m["bar"].Value))
+	})
+
+	t.Run("getmulti keys split over batches", func(t *testing.T) {
+		// Make sure we test batching and an odd remainder item in the last batch.
+		numItems := c.getMultiBatchSize()*2 + 1
+
+		var keys []string
+		for i := range numItems {
+			keys = append(keys, fmt.Sprintf("getmulti-batching-%d", i))
+			require.NoError(t, c.Set(&Item{
+				Key:        keys[i],
+				Expiration: 300,
+				Value:      []byte(fmt.Sprintf("getmulti-batching-value-%d", i)),
+			}))
+		}
+
+		m, err := c.GetMulti(context.Background(), keys)
+		require.NoError(t, err)
+		require.Len(t, m, numItems)
 	})
 
 	t.Run("getmulti context cancellation", func(t *testing.T) {
@@ -308,7 +336,7 @@ func testWithClient(t *testing.T, c *Client) {
 		const numItems = 64
 		items := getItems(numItems)
 
-		res, err := c.SetMulti(items, 4)
+		res, err := c.SetMulti(items)
 		require.NoError(t, err)
 		require.Equal(t, numItems, res.Stored)
 		require.Zero(t, res.Failed, "res: %+v", res)
@@ -328,7 +356,7 @@ func testWithClient(t *testing.T, c *Client) {
 			{Key: "key-2", Value: make([]byte, 128)},
 		}
 
-		res, err := c.SetMulti(items, 1)
+		res, err := c.SetMulti(items)
 		require.Equal(t, len(items), res.Rejected, "res: %+v", res)
 		require.Error(t, err, "expected fatal error from SetMulti for invalid key: %+v", res)
 	})
@@ -871,12 +899,11 @@ func TestClient_Close_ShouldBeIdempotent(t *testing.T) {
 func BenchmarkGetMulti(b *testing.B) {
 	startServer(b, "localhost", 11221)
 	c := New(net.JoinHostPort("localhost", strconv.Itoa(11221)))
-	b.Cleanup(func() {
-		c.Close()
-	})
+	b.Cleanup(c.Close)
+	c.GetMultiBatchSize = 128
 
 	var keys []string
-	for i := 0; i < 100; i++ {
+	for i := range 512 {
 		key := fmt.Sprintf("bench-%d", i)
 		keys = append(keys, key)
 
@@ -1046,7 +1073,7 @@ func BenchmarkSetMulti(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := c.SetMulti(items, benchSetNumItems); err != nil {
+		if _, err := c.SetMulti(items); err != nil {
 			b.Fatalf("unexpected error: %s", err)
 		}
 	}
@@ -1353,7 +1380,7 @@ func TestWithShardKey(t *testing.T) {
 		key := "setmulti-key"
 		shardKey := stringOnOtherServer(t, servers, key)
 		withShardKey := WithShardKey(shardKey)
-		_, err := c.SetMulti([]*Item{{Key: key, Expiration: 300, Value: []byte("10")}}, 1, withShardKey)
+		_, err := c.SetMulti([]*Item{{Key: key, Expiration: 300, Value: []byte("10")}}, withShardKey)
 		require.NoError(t, err)
 
 		_, err = c.Get(key, withShardKey)
@@ -1363,7 +1390,7 @@ func TestWithShardKey(t *testing.T) {
 	t.Run("SetMulti acts on an item that sits on the server of the per-item shard key", func(t *testing.T) {
 		key := "setmulti-key-per-item"
 		shardKey := stringOnOtherServer(t, servers, key)
-		_, err := c.SetMulti([]*Item{{Key: key, ShardKey: shardKey, Expiration: 300, Value: []byte("10")}}, 1)
+		_, err := c.SetMulti([]*Item{{Key: key, ShardKey: shardKey, Expiration: 300, Value: []byte("10")}})
 		require.NoError(t, err)
 
 		_, err = c.Get(key, WithShardKey(shardKey))
@@ -1379,7 +1406,7 @@ func TestWithShardKey(t *testing.T) {
 			{Key: "set-multi-key-per-item-b-1", ShardKey: shardKeyB, Expiration: 180, Value: []byte("3")},
 			{Key: "set-multi-key-per-item-b-2", ShardKey: shardKeyB, Expiration: 180, Value: []byte("4")},
 		}
-		res, err := c.SetMulti(items, 2)
+		res, err := c.SetMulti(items)
 		require.NoError(t, err)
 		require.Equal(t, len(items), res.Stored, "SetMulti results: %+v", res)
 
@@ -1391,7 +1418,7 @@ func TestWithShardKey(t *testing.T) {
 	})
 
 	t.Run("SetMulti returns an error for conflicting option and per-item shard keys", func(t *testing.T) {
-		_, err := c.SetMulti([]*Item{{Key: "key-1", ShardKey: "shard-key-1", Expiration: 30, Value: []byte("1")}}, 1, WithShardKey("shard-key-2"))
+		_, err := c.SetMulti([]*Item{{Key: "key-1", ShardKey: "shard-key-1", Expiration: 30, Value: []byte("1")}}, WithShardKey("shard-key-2"))
 		require.ErrorIs(t, err, ErrMalformedKey)
 	})
 
@@ -1533,7 +1560,7 @@ func TestWithShardKey(t *testing.T) {
 					},
 					"Set": func() error { return rc.Set(newItem(), withShardKey) },
 					"SetMulti": func() error {
-						_, err := rc.SetMulti([]*Item{newItem()}, 1, withShardKey)
+						_, err := rc.SetMulti([]*Item{newItem()}, withShardKey)
 						return err
 					},
 					"Add":            func() error { return rc.Add(newItem(), withShardKey) },
@@ -1590,7 +1617,7 @@ func TestWithShardKey(t *testing.T) {
 			},
 			"Set": func() error { return rc.Set(newItem(), withShardKey) },
 			"SetMulti": func() error {
-				_, err := rc.SetMulti([]*Item{newItem()}, 1, withShardKey)
+				_, err := rc.SetMulti([]*Item{newItem()}, withShardKey)
 				return err
 			},
 			"Add":            func() error { return rc.Add(newItem(), withShardKey) },
