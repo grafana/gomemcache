@@ -233,7 +233,7 @@ func testWithClient(t *testing.T, c *Client) {
 	})
 
 	t.Run("getmulti keys split over batches", func(t *testing.T) {
-		// Make sure we test batching and an odd remainer item in the last batch.
+		// Make sure we test batching and an odd remainder item in the last batch.
 		numItems := c.getMultiBatchSize()*2 + 1
 
 		var keys []string
