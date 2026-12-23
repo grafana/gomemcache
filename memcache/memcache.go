@@ -1326,13 +1326,6 @@ func (c *Client) Delete(key string, opts ...Option) error {
 	})
 }
 
-// DeleteAll deletes all items in the cache.
-func (c *Client) DeleteAll() error {
-	return c.withKeyRw("", "", func(conn *conn) error {
-		return writeExpectf(conn.rw, resultDeleted, "flush_all\r\n")
-	})
-}
-
 // Ping checks all instances if they are alive. Returns error if any
 // of them is down.
 func (c *Client) Ping() error {
