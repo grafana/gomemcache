@@ -391,7 +391,27 @@ func testWithClient(t *testing.T, c *Client) {
 	})
 
 	t.Run("touch", func(t *testing.T) {
-		testTouchWithClient(t, c)
+		const secondsToExpiry = int32(2)
+		// We will set foo and bar to expire in 2 seconds, then we'll keep touching
+		// foo every second
+		// After 3 seconds, we expect foo to be available, and bar to be expired
+		foo := &Item{Key: "foo", Value: []byte("fooval"), Expiration: secondsToExpiry}
+		bar := &Item{Key: "bar", Value: []byte("barval"), Expiration: secondsToExpiry}
+
+		setTime := time.Now()
+		require.NoError(t, c.Set(foo))
+		require.NoError(t, c.Set(bar))
+
+		for s := 0; s < 3; s++ {
+			time.Sleep(1 * time.Second)
+			require.NoError(t, c.Touch(foo.Key, secondsToExpiry), "error touching foo")
+		}
+
+		_, err := c.Get("foo")
+		require.NoError(t, err, "touching failed to keep item foo alive")
+
+		_, err = c.Get("bar")
+		require.ErrorIs(t, err, ErrCacheMiss, "item bar did not expire within %v seconds", time.Since(setTime).Seconds())
 	})
 
 	t.Run("compare and swap", func(t *testing.T) {
@@ -433,29 +453,24 @@ func testWithClient(t *testing.T, c *Client) {
 	})
 }
 
-func testTouchWithClient(t *testing.T, c *Client) {
-	const secondsToExpiry = int32(2)
+func countFreeConns(c *Client) (recentlyUsed, idle int) {
+	for _, stripe := range c.stripes {
+		stripe.mtx.Lock()
 
-	// We will set foo and bar to expire in 2 seconds, then we'll keep touching
-	// foo every second
-	// After 3 seconds, we expect foo to be available, and bar to be expired
-	foo := &Item{Key: "foo", Value: []byte("fooval"), Expiration: secondsToExpiry}
-	bar := &Item{Key: "bar", Value: []byte("barval"), Expiration: secondsToExpiry}
+		for _, freeConnections := range stripe.free {
+			for _, freeConn := range freeConnections {
+				if time.Since(freeConn.idleSince) >= c.RecentlyUsedConnsThreshold {
+					idle++
+				} else {
+					recentlyUsed++
+				}
+			}
+		}
 
-	setTime := time.Now()
-	require.NoError(t, c.Set(foo))
-	require.NoError(t, c.Set(bar))
-
-	for s := 0; s < 3; s++ {
-		time.Sleep(1 * time.Second)
-		require.NoError(t, c.Touch(foo.Key, secondsToExpiry), "error touching foo")
+		stripe.mtx.Unlock()
 	}
 
-	_, err := c.Get("foo")
-	require.NoError(t, err, "touching failed to keep item foo alive")
-
-	_, err = c.Get("bar")
-	require.ErrorIs(t, err, ErrCacheMiss, "item bar did not expire within %v seconds", time.Since(setTime).Seconds())
+	return
 }
 
 func TestClient_releaseIdleConnections(t *testing.T) {
@@ -481,26 +496,6 @@ func TestClient_releaseIdleConnections(t *testing.T) {
 		require.NoError(t, err, "unexpected error getting connection")
 
 		return connection
-	}
-
-	countFreeConns := func(c *Client) (recentlyUsed, idle int) {
-		for _, stripe := range c.stripes {
-			stripe.mtx.Lock()
-
-			for _, freeConnections := range stripe.free {
-				for _, freeConn := range freeConnections {
-					if time.Since(freeConn.idleSince) >= c.RecentlyUsedConnsThreshold {
-						idle++
-					} else {
-						recentlyUsed++
-					}
-				}
-			}
-
-			stripe.mtx.Unlock()
-		}
-
-		return
 	}
 
 	t.Run("noop if there are no free connections", func(t *testing.T) {
@@ -711,26 +706,181 @@ func TestClient_GetMulti_ContextCancelled(t *testing.T) {
 	})
 }
 
-func TestServerError_KeepsConnectionOpen(t *testing.T) {
-	// countFreeConns returns the number of connections in the client's free pool.
-	countFreeConns := func(c *Client) int {
-		total := 0
+func TestClient_MaxConnectionsHandled(t *testing.T) {
+	t.Run("Get", func(t *testing.T) {
+		c, srvw, srvReqs := getClientWithFakeServer(t)
 
-		for _, stripe := range c.stripes {
-			stripe.mtx.Lock()
-			total += len(stripe.free[dummyAddr{}.String()])
-			stripe.mtx.Unlock()
-		}
+		resCh := make(chan *Item)
+		errCh := make(chan error)
+		go func() {
+			res, err := c.Get("foo")
+			resCh <- res
+			errCh <- err
+		}()
 
-		return total
-	}
+		require.Equal(t, "gets foo\r\n", <-srvReqs)
+		_, err := io.WriteString(srvw, "ERROR Too many open connections\r\n")
+		require.NoError(t, err)
 
+		res := <-resCh
+		err = <-errCh
+
+		require.Empty(t, res)
+		require.ErrorIs(t, err, ErrMaxConnections)
+
+		recent, idle := countFreeConns(c)
+		require.Zero(t, recent+idle, "expected no free connections")
+	})
+
+	t.Run("GetMulti", func(t *testing.T) {
+		c, srvw, srvReqs := getClientWithFakeServer(t)
+
+		resCh := make(chan map[string]*Item)
+		errCh := make(chan error)
+		go func() {
+			res, err := c.GetMulti(context.Background(), []string{"foo", "bar"})
+			resCh <- res
+			errCh <- err
+		}()
+
+		require.Equal(t, "gets foo bar\r\n", <-srvReqs)
+		_, err := io.WriteString(srvw, "ERROR Too many open connections\r\n")
+		require.NoError(t, err)
+
+		res := <-resCh
+		err = <-errCh
+
+		require.Empty(t, res)
+		require.ErrorIs(t, err, ErrMaxConnections)
+
+		recent, idle := countFreeConns(c)
+		require.Zero(t, recent+idle, "expected no free connections")
+	})
+
+	t.Run("Set", func(t *testing.T) {
+		c, srvw, srvReqs := getClientWithFakeServer(t)
+
+		errCh := make(chan error)
+		go func() {
+			errCh <- c.Set(&Item{Key: "foo", Value: []byte("hello")})
+		}()
+
+		<-srvReqs // set
+		<-srvReqs // data block
+		_, err := io.WriteString(srvw, "ERROR Too many open connections\r\n")
+		require.NoError(t, err)
+
+		err = <-errCh
+		require.ErrorIs(t, err, ErrMaxConnections)
+
+		recent, idle := countFreeConns(c)
+		require.Zero(t, recent+idle, "expected no free connections")
+	})
+
+	t.Run("SetMulti", func(t *testing.T) {
+		c, srvw, srvReqs := getClientWithFakeServer(t)
+
+		resCh := make(chan StorageMultiResult)
+		errCh := make(chan error)
+		go func() {
+			res, err := c.SetMulti([]*Item{
+				{Key: "foo", Value: []byte("hello")},
+				{Key: "bar", Value: []byte("world")},
+			})
+
+			resCh <- res
+			errCh <- err
+		}()
+
+		<-srvReqs // first multi set
+		<-srvReqs // data block
+		<-srvReqs // second multi set
+		<-srvReqs // data block
+		<-srvReqs // meta no-op
+
+		_, err := io.WriteString(srvw, "ERROR Too many open connections\r\n")
+		require.NoError(t, err)
+
+		res := <-resCh
+		err = <-errCh
+		require.Equal(t, 2, res.Failed)
+		require.ErrorIs(t, err, ErrMaxConnections)
+
+		recent, idle := countFreeConns(c)
+		require.Zero(t, recent+idle, "expected no free connections")
+	})
+
+	t.Run("Touch", func(t *testing.T) {
+		c, srvw, srvReqs := getClientWithFakeServer(t)
+
+		errCh := make(chan error)
+		go func() {
+			errCh <- c.Touch("foo", 30)
+		}()
+
+		<-srvReqs // touch
+		_, err := io.WriteString(srvw, "ERROR Too many open connections\r\n")
+		require.NoError(t, err)
+
+		err = <-errCh
+		require.ErrorIs(t, err, ErrMaxConnections)
+
+		recent, idle := countFreeConns(c)
+		require.Zero(t, recent+idle, "expected no free connections")
+	})
+
+	t.Run("Delete", func(t *testing.T) {
+		c, srvw, srvReqs := getClientWithFakeServer(t)
+
+		errCh := make(chan error)
+		go func() {
+			errCh <- c.Delete("foo")
+		}()
+
+		<-srvReqs // delete
+		_, err := io.WriteString(srvw, "ERROR Too many open connections\r\n")
+		require.NoError(t, err)
+
+		err = <-errCh
+		require.ErrorIs(t, err, ErrMaxConnections)
+
+		recent, idle := countFreeConns(c)
+		require.Zero(t, recent+idle, "expected no free connections")
+	})
+
+	t.Run("Increment", func(t *testing.T) {
+		c, srvw, srvReqs := getClientWithFakeServer(t)
+
+		resCh := make(chan uint64)
+		errCh := make(chan error)
+		go func() {
+			res, err := c.Increment("foo", 1)
+			resCh <- res
+			errCh <- err
+		}()
+
+		<-srvReqs // incr
+		_, err := io.WriteString(srvw, "ERROR Too many open connections\r\n")
+		require.NoError(t, err)
+
+		res := <-resCh
+		err = <-errCh
+		require.Equal(t, uint64(0), res)
+		require.ErrorIs(t, err, ErrMaxConnections)
+
+		recent, idle := countFreeConns(c)
+		require.Zero(t, recent+idle, "expected no free connections")
+	})
+}
+
+func TestClient_ServerErrorKeepsConnectionOpen(t *testing.T) {
 	// assertReusable verifies that the connection went back to the free pool and
 	// that a subsequent request over the very same connection still works.
 	assertReusable := func(t *testing.T, c *Client, srvw io.Writer, srvReqs <-chan string) {
 		t.Helper()
 
-		require.Equal(t, 1, countFreeConns(c), "free conns after SERVER_ERROR")
+		recentlyUsed, idle := countFreeConns(c)
+		require.Equal(t, 1, recentlyUsed+idle, "free conns after SERVER_ERROR")
 
 		errCh := make(chan error)
 		go func() {
@@ -834,7 +984,9 @@ func TestServerError_KeepsConnectionOpen(t *testing.T) {
 		err = <-errCh
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrServerError)
-		require.Equal(t, 0, countFreeConns(c), "free conns after unexpected response")
+
+		recent, idle := countFreeConns(c)
+		require.Equal(t, 0, recent+idle, "free conns after unexpected response")
 	})
 }
 
