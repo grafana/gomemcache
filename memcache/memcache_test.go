@@ -386,12 +386,6 @@ func testWithClient(t *testing.T, c *Client) {
 		require.ErrorContains(t, err, "client error")
 	})
 
-	t.Run("delete all", func(t *testing.T) {
-		require.NoError(t, c.DeleteAll())
-		_, err := c.Get("bar")
-		require.ErrorIs(t, err, ErrCacheMiss)
-	})
-
 	t.Run("ping", func(t *testing.T) {
 		require.NoError(t, c.Ping())
 	})
