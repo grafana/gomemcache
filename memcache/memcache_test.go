@@ -706,6 +706,27 @@ func TestClient_GetMulti_ContextCancelled(t *testing.T) {
 	})
 }
 
+type rejectingOperationGate struct{}
+
+func (r rejectingOperationGate) Allow(net.Addr) bool           { return false }
+func (r rejectingOperationGate) RecordFailure(net.Addr, error) {}
+func (r rejectingOperationGate) RecordSuccess(net.Addr)        {}
+
+func TestClient_OperationGate(t *testing.T) {
+	c, _, _ := getClientWithFakeServer(t)
+	c.Gate = &rejectingOperationGate{}
+
+	err := c.Delete("foo")
+	require.ErrorIs(t, err, ErrOperationRejected)
+	err = c.Touch("bar", 300)
+	require.ErrorIs(t, err, ErrOperationRejected)
+	err = c.FlushAll()
+	require.ErrorIs(t, err, ErrOperationRejected)
+
+	recent, idle := countFreeConns(c)
+	require.Zero(t, recent+idle, "expected no free connections")
+}
+
 func TestClient_MaxConnectionsHandled(t *testing.T) {
 	t.Run("Get", func(t *testing.T) {
 		c, srvw, srvReqs := getClientWithFakeServer(t)

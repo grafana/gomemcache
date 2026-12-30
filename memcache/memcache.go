@@ -72,6 +72,10 @@ var (
 	// ErrMaxConnections is returned when the server has rejected and
 	// closed our connection because there are too many other open connections.
 	ErrMaxConnections = errors.New("memcache: too many open connections")
+
+	// ErrOperationRejected is returned when an OperationGate implementation has
+	// decided an operation against a particular server should not be executed.
+	ErrOperationRejected = errors.New("memcache: operation rejected by gate")
 )
 
 const (
@@ -197,6 +201,7 @@ func NewStripedFromSelector(ss ServerSelector, numStripes int) *Client {
 	}
 
 	c := &Client{
+		Gate:     &NopOperationGate{},
 		selector: ss,
 		closed:   make(chan struct{}),
 		stripes:  stripes,
@@ -260,6 +265,11 @@ type Client struct {
 	// batches. If unset, a default value is used.
 	SetMultiBatchSize int
 
+	// Gate decides if operations against a specific server can proceed based on past
+	// successes and failures against that server. By default, a no-op gate is used
+	// which allows all operations to proceed.
+	Gate OperationGate
+
 	// closed channel gets closed once the Client.Close() is called. Once closed,
 	// resources should be released.
 	closed    chan struct{}
@@ -298,6 +308,33 @@ type Item struct {
 	// required for a CompareAndSwap request to succeed.
 	CasID uint64
 }
+
+// OperationGate is used to decide if operations against an individual
+// server should proceed based on past successes and failures.
+type OperationGate interface {
+	// Allow returns true if an operation against the given server should
+	// proceed, false otherwise.
+	Allow(addr net.Addr) bool
+
+	// RecordFailure records when a non-resumable error happens while performing
+	// an operation against the given server. Implementations are free to consider
+	// all or only some errors in their calculations. A non-resumable error is any
+	// error that leaves the connection in an unknown state which requires it to
+	// be closed.
+	RecordFailure(addr net.Addr, err error)
+
+	// RecordSuccess records when a connection is returned to the free-list after
+	// a successful operation or a resumable error ("not stored", "exists", etc.).
+	RecordSuccess(addr net.Addr)
+}
+
+// NopOperationGate is an OperationGate that allows all operations regardless of
+// successes or failures. It is the default gate used if one isn't otherwise set.
+type NopOperationGate struct{}
+
+func (n NopOperationGate) Allow(net.Addr) bool           { return true }
+func (n NopOperationGate) RecordFailure(net.Addr, error) {}
+func (n NopOperationGate) RecordSuccess(net.Addr)        {}
 
 const (
 	cacheLineSize = 64                                     //nolint:unused
@@ -349,8 +386,10 @@ func (cn *conn) extendDeadlineLong() {
 // are bad.
 func (cn *conn) condRelease(err *error) {
 	if *err == nil || resumableError(*err) {
+		cn.c.Gate.RecordSuccess(cn.addr)
 		cn.release()
 	} else {
+		cn.c.Gate.RecordFailure(cn.addr, *err)
 		_ = cn.nc.Close()
 	}
 }
@@ -545,23 +584,26 @@ func (c *Client) dial(addr net.Addr) (net.Conn, error) {
 }
 
 func (c *Client) getConn(addr net.Addr) (*conn, error) {
-	var (
-		writer *bufio.Writer
-		reader *bufio.Reader
-	)
+	if !c.Gate.Allow(addr) {
+		return nil, fmt.Errorf("%w: server %s", ErrOperationRejected, addr)
+	}
 
 	cn, ok := c.getFreeConn(addr)
 	if ok {
 		cn.extendDeadline()
 		return cn, nil
 	}
+
 	nc, err := c.dial(addr)
 	if err != nil {
+		// Record a failure connecting to a server here since we won't get to
+		// the point of wrapping it with a conn object and releasing it.
+		c.Gate.RecordFailure(addr, err)
 		return nil, err
 	}
 
-	writer = bufio.NewWriter(nc)
-	reader = bufio.NewReader(nc)
+	writer := bufio.NewWriter(nc)
+	reader := bufio.NewReader(nc)
 
 	cn = &conn{
 		nc:   nc,
